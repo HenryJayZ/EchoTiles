@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:math';
-import 'dart:ui';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import '../l10n/app_localizations.dart';
@@ -24,7 +23,7 @@ class GameScreen extends StatefulWidget {
   State<GameScreen> createState() => _GameScreenState();
 }
 
-class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateMixin {
+class _GameScreenState extends State<GameScreen> with TickerProviderStateMixin {
   static const double _targetLineFactor = 0.80;
   static const double _tileHeightFactor = 0.20;
   static const double _beatGap = 0.06;
@@ -35,6 +34,20 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
   GameStatus _status = GameStatus.ready;
   final List<GameTile> _tiles = [];
   final List<HitFeedback> _feedbacks = [];
+
+  // Pre-allocated particle pool: fixed size, reused every hit so the
+  // render loop never allocates spark objects per frame.
+  static const int _particlePoolSize = 96;
+  final List<_Particle> _particles = List<_Particle>.generate(
+    _particlePoolSize,
+    (_) => _Particle(),
+  );
+  int _particleCursor = 0;
+
+  // Per-lane tap flash, decayed in _onTick (1.0 = just tapped).
+  final List<double> _laneFlash = <double>[0.0, 0.0, 0.0, 0.0];
+
+  late final AnimationController _comboPopController;
   final Map<int, int> _activePointerTiles = {};
   final List<int> _lanePatternQueue = [];
   final List<double> _gapPatternQueue = [];
@@ -69,6 +82,10 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
     _totalNotes = widget.song.notesCount;
     _initLevel();
     _ticker = createTicker(_onTick);
+    _comboPopController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 180),
+    );
     _listenAudio();
   }
 
@@ -126,6 +143,13 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
     }
     _tiles.clear();
     _feedbacks.clear();
+    for (final p in _particles) {
+      p.active = false;
+      p.life = 0;
+    }
+    for (int i = 0; i < _laneFlash.length; i++) {
+      _laneFlash[i] = 0.0;
+    }
     _activePointerTiles.clear();
     _lanePatternQueue.clear();
     _gapPatternQueue.clear();
@@ -275,6 +299,22 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
     final currentSpeed = _baseScrollSpeed * (startMultiplier + pow(_songProgress, 2.5) * 1.50);
 
     setState(() {
+      for (int i = 0; i < _laneFlash.length; i++) {
+        if (_laneFlash[i] > 0) {
+          _laneFlash[i] = (_laneFlash[i] - dt * 3.0).clamp(0.0, 1.0);
+        }
+      }
+      for (final p in _particles) {
+        if (!p.active) continue;
+        p.life -= dt;
+        if (p.life <= 0) {
+          p.active = false;
+          continue;
+        }
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.vy += 420.0 * dt;
+      }
       for (final tile in _tiles) {
         tile.y += currentSpeed * dt;
         if (tile.isHolding && tile.isLong) {
@@ -288,6 +328,7 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
             _combo++;
             if (_combo > _maxCombo) _maxCombo = _combo;
             Haptics.light();
+            _popCombo();
           }
 
           if (tile.holdProgress >= 1.0) {
@@ -307,6 +348,12 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
                 timestamp: DateTime.now().millisecondsSinceEpoch,
               ),
             );
+            _spawnParticles(
+              (tile.lane + 0.5) * (sw / 4),
+              sh * _targetLineFactor,
+              HitQuality.perfect,
+            );
+            _flashLane(tile.lane);
           }
         }
       }
@@ -438,6 +485,42 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
     return 0;
   }
 
+  void _spawnParticles(double x, double y, HitQuality quality) {
+    final int count = switch (quality) {
+      HitQuality.perfect => 18,
+      HitQuality.great => 14,
+      HitQuality.good => 10,
+      HitQuality.miss => 8,
+    };
+    for (int i = 0; i < count; i++) {
+      final p = _particles[_particleCursor];
+      _particleCursor = (_particleCursor + 1) % _particlePoolSize;
+      final angle = _rng.nextDouble() * 6.283185307179586;
+      final speed = 60.0 + _rng.nextDouble() * 180.0;
+      p.x = x;
+      p.y = y;
+      p.vx = cos(angle) * speed;
+      p.vy = sin(angle) * speed - 60.0;
+      p.life = 0.35 + _rng.nextDouble() * 0.35;
+      p.maxLife = p.life;
+      p.kind = quality.index;
+      p.active = true;
+    }
+  }
+
+  void _flashLane(int lane) {
+    if (lane >= 0 && lane < _laneFlash.length) {
+      _laneFlash[lane] = 1.0;
+    }
+  }
+
+  void _popCombo() {
+    if (_comboPopController.isAnimating) {
+      _comboPopController.stop();
+    }
+    _comboPopController.forward(from: 0.0);
+  }
+
   void _onPointerDown(PointerDownEvent event, Size screenSize) {
     if (_status == GameStatus.gameOver || _status == GameStatus.victory || _status == GameStatus.paused) {
       return;
@@ -470,6 +553,8 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
     }
 
     if (hitTile == null) {
+      _flashLane(tapLane);
+      _spawnParticles(tapX, tapY, HitQuality.miss);
       _triggerMistake(tapLane, Offset(tapX, tapY));
       if (_allowMistakes) setState(() {});
       return;
@@ -536,6 +621,9 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
         timestamp: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    _spawnParticles(tapX, tapY, quality);
+    _flashLane(tapLane);
+    _popCombo();
     setState(() {});
   }
 
@@ -585,6 +673,7 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
 
   @override
   void dispose() {
+    _comboPopController.dispose();
     _ticker.dispose();
     _durationSub?.cancel();
     _positionSub?.cancel();
@@ -618,18 +707,23 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
                   onPointerMove: (e) => _onPointerMove(e, size),
                   onPointerUp: _onPointerUp,
                   onPointerCancel: _onPointerCancel,
-                  child: CustomPaint(
-                    size: size,
-                    painter: _GameTilesPainter(
-                      tiles: _tiles,
-                      feedbacks: _feedbacks,
-                      appTheme: theme,
-                      failedLane: _failedLane,
-                      isReady: _status == GameStatus.ready,
-                      targetLineFactor: _targetLineFactor,
-                      tileHeightFactor: _tileHeightFactor,
-                      startLabel: l10n.start,
-                      qualityLabels: qualityLabels,
+                  child: RepaintBoundary(
+                    child: CustomPaint(
+                      size: size,
+                      painter: _GameTilesPainter(
+                        tiles: _tiles,
+                        feedbacks: _feedbacks,
+                        particles: _particles,
+                        laneFlash: _laneFlash,
+                        combo: _combo,
+                        appTheme: theme,
+                        failedLane: _failedLane,
+                        isReady: _status == GameStatus.ready,
+                        targetLineFactor: _targetLineFactor,
+                        tileHeightFactor: _tileHeightFactor,
+                        startLabel: l10n.start,
+                        qualityLabels: qualityLabels,
+                      ),
                     ),
                   ),
                 );
@@ -651,10 +745,8 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
   }
 
   Widget _buildHeader(AppThemeData theme) {
-    return ClipRect(
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-        child: Container(
+    return RepaintBoundary(
+      child: Container(
           decoration: BoxDecoration(
             color: theme.surface.withValues(alpha: 0.82),
             border: Border(
@@ -693,19 +785,34 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
                             ),
                           ),
                           if (_combo > 1)
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: theme.playBg,
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                              child: Text(
-                                AppLocalizations.of(context).comboLabel(_combo),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 1.0,
+                            AnimatedBuilder(
+                              animation: _comboPopController,
+                              builder: (context, child) {
+                                final double t = _comboPopController.value
+                                    .clamp(0.0, 1.0);
+                                final double scale = 1.0 + 0.28 * (1.0 - t);
+                                return Transform.scale(
+                                  scale: scale.isFinite ? scale : 1.0,
+                                  child: child,
+                                );
+                              },
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 2,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: theme.playBg,
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Text(
+                                  AppLocalizations.of(context).comboLabel(_combo),
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w900,
+                                    letterSpacing: 1.0,
+                                  ),
                                 ),
                               ),
                             ),
@@ -743,7 +850,6 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
             ),
           ),
         ),
-      ),
     );
   }
 
@@ -755,15 +861,12 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
           margin: const EdgeInsets.symmetric(horizontal: 32),
           padding: const EdgeInsets.all(28),
           decoration: BoxDecoration(
-            color: theme.dialogBg,
+            color: theme.dialogBg.withValues(alpha: 0.94),
             borderRadius: BorderRadius.circular(28),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black26,
-                blurRadius: 20,
-                offset: Offset(0, 10),
-              ),
-            ],
+            border: Border.all(
+              color: theme.border.withValues(alpha: 0.6),
+              width: 1.2,
+            ),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -835,15 +938,12 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
           margin: const EdgeInsets.symmetric(horizontal: 28),
           padding: const EdgeInsets.all(28),
           decoration: BoxDecoration(
-            color: theme.dialogBg,
+            color: theme.dialogBg.withValues(alpha: 0.94),
             borderRadius: BorderRadius.circular(28),
-            boxShadow: const [
-              BoxShadow(
-                color: Colors.black38,
-                blurRadius: 24,
-                offset: Offset(0, 12),
-              ),
-            ],
+            border: Border.all(
+              color: theme.border.withValues(alpha: 0.6),
+              width: 1.2,
+            ),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -956,6 +1056,9 @@ class _GameScreenState extends State<GameScreen> with SingleTickerProviderStateM
 class _GameTilesPainter extends CustomPainter {
   final List<GameTile> tiles;
   final List<HitFeedback> feedbacks;
+  final List<_Particle> particles;
+  final List<double> laneFlash;
+  final int combo;
   final AppThemeData appTheme;
   final int failedLane;
   final bool isReady;
@@ -967,6 +1070,9 @@ class _GameTilesPainter extends CustomPainter {
   _GameTilesPainter({
     required this.tiles,
     required this.feedbacks,
+    required this.particles,
+    required this.laneFlash,
+    required this.combo,
     required this.appTheme,
     required this.failedLane,
     required this.isReady,
@@ -976,107 +1082,270 @@ class _GameTilesPainter extends CustomPainter {
     required this.qualityLabels,
   });
 
+  // Pre-cached paints and background shader: reused every frame and
+  // never allocated inside paint(). The shader is rebuilt only when
+  // the canvas size or the quantized combo tier actually changes.
+  static final Paint _fillPaint = Paint()..style = PaintingStyle.fill;
+  static final Paint _strokePaint = Paint()..style = PaintingStyle.stroke;
+  static Size? _cachedBgSize;
+  static int _cachedBgKey = -1;
+  static Shader? _cachedBgShader;
+
+  Shader _backgroundShader(Size size) {
+    final double t = (combo / 50.0).clamp(0.0, 1.0);
+    final int key = (t * 20).round();
+    if (_cachedBgShader != null &&
+        _cachedBgSize == size &&
+        _cachedBgKey == key) {
+      return _cachedBgShader!;
+    }
+    final bool isLight = appTheme.background.computeLuminance() > 0.4;
+    final Color top;
+    final Color mid;
+    final Color bottom;
+    if (isLight) {
+      top = appTheme.background;
+      mid = Color.lerp(
+        appTheme.surfaceVariant,
+        const Color(0xFF67E8F9),
+        t * 0.45,
+      )!;
+      bottom = Color.lerp(
+        appTheme.surfaceVariant,
+        const Color(0xFFFDE68A),
+        t * t * 0.35,
+      )!;
+    } else {
+      top = Color.lerp(appTheme.background, const Color(0xFF04061A), 0.55)!;
+      mid = Color.lerp(
+        const Color(0xFF0D1533),
+        const Color(0xFF0E3A5C),
+        t,
+      )!;
+      bottom = Color.lerp(
+        const Color(0xFF070B24),
+        const Color(0xFF3A2410),
+        t * t,
+      )!;
+    }
+    _cachedBgShader = LinearGradient(
+      begin: Alignment.topCenter,
+      end: Alignment.bottomCenter,
+      colors: [top, mid, bottom],
+    ).createShader(Offset.zero & size);
+    _cachedBgSize = size;
+    _cachedBgKey = key;
+    return _cachedBgShader!;
+  }
+
   @override
   void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
     final laneWidth = size.width / 4;
 
-    final laneDividerPaint = Paint()
-      ..color = appTheme.border.withValues(alpha: 0.35)
-      ..strokeWidth = 1.5;
+    // Animated gradient background, shifting with the combo tier.
+    _fillPaint
+      ..shader = _backgroundShader(size)
+      ..color = const Color(0xFFFFFFFF);
+    canvas.drawRect(Offset.zero & size, _fillPaint);
+    _fillPaint.shader = null;
 
+    // Lane tap flashes (decayed in State; paint only reads them).
+    for (int i = 0; i < 4 && i < laneFlash.length; i++) {
+      final double flash = laneFlash[i].clamp(0.0, 1.0);
+      if (flash <= 0.01) continue;
+      _fillPaint.color = appTheme.playBg.withValues(alpha: flash * 0.16);
+      canvas.drawRect(
+        Rect.fromLTWH(i * laneWidth, 0, laneWidth, size.height),
+        _fillPaint,
+      );
+    }
+    _fillPaint.color = const Color(0xFFFFFFFF);
+
+    // Subtle vertical lane dividers.
+    _strokePaint
+      ..color = appTheme.border.withValues(alpha: 0.35)
+      ..strokeWidth = 1.5
+      ..shader = null;
     for (int i = 1; i < 4; i++) {
       final x = i * laneWidth;
-      canvas.drawLine(Offset(x, 0), Offset(x, size.height), laneDividerPaint);
+      canvas.drawLine(Offset(x, 0), Offset(x, size.height), _strokePaint);
     }
 
+    // Glowing hit line: wide soft pass plus a crisp core pass.
     final targetLineY = size.height * targetLineFactor;
-    final targetLinePaint = Paint()
-      ..color = appTheme.playBg.withValues(alpha: 0.55)
+    _strokePaint
+      ..color = appTheme.playBg.withValues(alpha: 0.18)
+      ..strokeWidth = 10.0;
+    canvas.drawLine(
+      Offset(0, targetLineY),
+      Offset(size.width, targetLineY),
+      _strokePaint,
+    );
+    _strokePaint
+      ..color = appTheme.playBg.withValues(alpha: 0.75)
       ..strokeWidth = 2.5;
-    canvas.drawLine(Offset(0, targetLineY), Offset(size.width, targetLineY), targetLinePaint);
+    canvas.drawLine(
+      Offset(0, targetLineY),
+      Offset(size.width, targetLineY),
+      _strokePaint,
+    );
 
-    if (failedLane >= 0) {
-      final failRect = Rect.fromLTWH(failedLane * laneWidth, 0, laneWidth, size.height);
-      final failPaint = Paint()..color = const Color(0xFFEF4444).withValues(alpha: 0.35);
-      canvas.drawRect(failRect, failPaint);
+    if (failedLane >= 0 && failedLane < 4) {
+      _fillPaint.color = const Color(0xFFEF4444).withValues(alpha: 0.35);
+      canvas.drawRect(
+        Rect.fromLTWH(failedLane * laneWidth, 0, laneWidth, size.height),
+        _fillPaint,
+      );
     }
 
+    final double cornerRadius = min(16.0, laneWidth * 0.18);
     for (final tile in tiles) {
       if (tile.isHit && !tile.isHolding) continue;
 
       final tileX = tile.lane * laneWidth;
       final tileHeight = size.height * tileHeightFactor * tile.length;
       final tileY = (tile.y * size.height) - tileHeight;
+      if (tileHeight <= 0 || laneWidth <= 4.0) continue;
 
-      final rect = Rect.fromLTWH(tileX + 2.0, tileY, laneWidth - 4.0, tileHeight);
+      final rect = Rect.fromLTWH(
+        tileX + 2.0,
+        tileY,
+        laneWidth - 4.0,
+        tileHeight,
+      );
+      final rrect = RRect.fromRectAndRadius(
+        rect,
+        Radius.circular(cornerRadius),
+      );
 
       if (tile.isLong) {
-        final tailPaint = Paint()..color = appTheme.tileTailColor.withValues(alpha: 0.70);
-        canvas.drawRect(rect, tailPaint);
+        _fillPaint.color = appTheme.tileTailColor.withValues(alpha: 0.72);
+        canvas.drawRRect(rrect, _fillPaint);
 
         if (tile.isHolding) {
-          final progressHeight = tileHeight * tile.holdProgress;
-          final filledRect = Rect.fromLTWH(
-            tileX + 2.0,
-            tileY + tileHeight - progressHeight,
-            laneWidth - 4.0,
-            progressHeight,
-          );
-          final hitFillPaint = Paint()..color = appTheme.tileHitColor.withValues(alpha: 0.85);
-          canvas.drawRect(filledRect, hitFillPaint);
-
+          final double progress = tile.holdProgress.clamp(0.0, 1.0);
+          final double progressHeight = tileHeight * progress;
+          if (progressHeight > 0) {
+            final filledRect = Rect.fromLTWH(
+              tileX + 2.0,
+              tileY + tileHeight - progressHeight,
+              laneWidth - 4.0,
+              progressHeight,
+            );
+            _fillPaint.color = appTheme.tileHitColor.withValues(alpha: 0.85);
+            canvas.drawRRect(
+              RRect.fromRectAndRadius(
+                filledRect,
+                Radius.circular(cornerRadius),
+              ),
+              _fillPaint,
+            );
+          }
           final contactY = tileY + tileHeight - progressHeight;
-          final sparkPaint = Paint()
+          _strokePaint
             ..color = Colors.white
             ..strokeWidth = 3.0;
-          canvas.drawLine(Offset(tileX + 3.0, contactY), Offset(tileX + laneWidth - 3.0, contactY), sparkPaint);
+          canvas.drawLine(
+            Offset(tileX + 3.0, contactY),
+            Offset(tileX + laneWidth - 3.0, contactY),
+            _strokePaint,
+          );
         }
 
-        final borderPaint = Paint()
-          ..color = tile.isHolding ? appTheme.tileHitColor : appTheme.tileBorder
-          ..style = PaintingStyle.stroke
+        // Glossy top specular rim on the hold trail.
+        _strokePaint
+          ..color = Colors.white.withValues(alpha: 0.55)
           ..strokeWidth = 2.0;
-        canvas.drawRect(rect, borderPaint);
+        canvas.drawLine(
+          Offset(tileX + 8.0, tileY + 3.0),
+          Offset(tileX + laneWidth - 8.0, tileY + 3.0),
+          _strokePaint,
+        );
+
+        _strokePaint
+          ..color = tile.isHolding ? appTheme.tileHitColor : appTheme.tileBorder
+          ..strokeWidth = 2.0;
+        canvas.drawRRect(rrect, _strokePaint);
 
         final centerX = tileX + laneWidth / 2;
         final circleRadius = min(16.0, (laneWidth - 14) / 2);
-        final circleCenter = Offset(centerX, tileY + tileHeight - circleRadius - 8);
-        final lineTop = tileY + 8;
-        final lineBottom = circleCenter.dy - circleRadius;
+        if (circleRadius > 0) {
+          final circleCenter = Offset(
+            centerX,
+            tileY + tileHeight - circleRadius - 8,
+          );
+          final lineTop = tileY + 8;
+          final lineBottom = circleCenter.dy - circleRadius;
 
-        if (lineBottom > lineTop) {
-          final linePaint = Paint()
-            ..color = Colors.white.withValues(alpha: tile.isHolding ? 0.95 : 0.75)
-            ..strokeWidth = 3.5
-            ..strokeCap = StrokeCap.round;
-          canvas.drawLine(Offset(centerX, lineTop), Offset(centerX, lineBottom), linePaint);
-          canvas.drawCircle(Offset(centerX, lineTop), 3.5, linePaint);
+          if (lineBottom > lineTop) {
+            _strokePaint
+              ..color = Colors.white.withValues(
+                alpha: tile.isHolding ? 0.95 : 0.75,
+              )
+              ..strokeWidth = 3.5
+              ..strokeCap = StrokeCap.round;
+            canvas.drawLine(
+              Offset(centerX, lineTop),
+              Offset(centerX, lineBottom),
+              _strokePaint,
+            );
+            _fillPaint.color = Colors.white.withValues(
+              alpha: tile.isHolding ? 0.95 : 0.75,
+            );
+            canvas.drawCircle(Offset(centerX, lineTop), 3.5, _fillPaint);
+            _strokePaint.strokeCap = StrokeCap.butt;
+          }
+
+          _fillPaint.color = tile.isHolding
+              ? appTheme.tileHitColor
+              : Colors.white.withValues(alpha: 0.95);
+          canvas.drawCircle(circleCenter, circleRadius, _fillPaint);
+
+          _strokePaint
+            ..color = tile.isHolding ? Colors.white : appTheme.tileBorder
+            ..strokeWidth = 2.5;
+          canvas.drawCircle(circleCenter, circleRadius, _strokePaint);
+
+          _fillPaint.color = tile.isHolding
+              ? Colors.white
+              : appTheme.tileColor;
+          canvas.drawCircle(circleCenter, circleRadius * 0.45, _fillPaint);
+        }
+      } else {
+        // Glossy tile: rich body, soft top sheen, crisp specular rim.
+        // Layered alpha fills only -- no runtime shadows or blurs.
+        _fillPaint.color = appTheme.tileColor;
+        canvas.drawRRect(rrect, _fillPaint);
+
+        final double sheenHeight = tileHeight * 0.38;
+        if (sheenHeight > 0) {
+          final sheenRect = Rect.fromLTWH(
+            tileX + 2.0,
+            tileY,
+            laneWidth - 4.0,
+            sheenHeight,
+          );
+          _fillPaint.color = Colors.white.withValues(alpha: 0.20);
+          canvas.drawRRect(
+            RRect.fromRectAndRadius(sheenRect, Radius.circular(cornerRadius)),
+            _fillPaint,
+          );
         }
 
-        final circlePaint = Paint()
-          ..color = tile.isHolding ? appTheme.tileHitColor : Colors.white.withValues(alpha: 0.95)
-          ..style = PaintingStyle.fill;
-        canvas.drawCircle(circleCenter, circleRadius, circlePaint);
-
-        final circleBorder = Paint()
-          ..color = tile.isHolding ? Colors.white : appTheme.tileBorder
-          ..style = PaintingStyle.stroke
-          ..strokeWidth = 2.5;
-        canvas.drawCircle(circleCenter, circleRadius, circleBorder);
-
-        final innerDot = Paint()
-          ..color = tile.isHolding ? Colors.white : appTheme.tileColor
-          ..style = PaintingStyle.fill;
-        canvas.drawCircle(circleCenter, circleRadius * 0.45, innerDot);
-      } else {
-        final tilePaint = Paint()..color = appTheme.tileColor;
-        canvas.drawRect(rect, tilePaint);
-
-        final borderPaint = Paint()
-          ..color = appTheme.tileBorder
-          ..style = PaintingStyle.stroke
+        _strokePaint
+          ..color = Colors.white.withValues(alpha: 0.65)
           ..strokeWidth = 2.0;
-        canvas.drawRect(rect, borderPaint);
+        canvas.drawLine(
+          Offset(tileX + 8.0, tileY + 3.0),
+          Offset(tileX + laneWidth - 8.0, tileY + 3.0),
+          _strokePaint,
+        );
+
+        _strokePaint
+          ..color = appTheme.tileBorder
+          ..strokeWidth = 2.0;
+        canvas.drawRRect(rrect, _strokePaint);
       }
 
       if (isReady && tile.id == 0) {
@@ -1102,6 +1371,34 @@ class _GameTilesPainter extends CustomPainter {
         );
       }
     }
+
+    // Hit particles from the pre-allocated pool (paint only reads it).
+    for (final p in particles) {
+      if (!p.active || p.maxLife <= 0) continue;
+      final double lifeRatio = (p.life / p.maxLife).clamp(0.0, 1.0);
+      if (lifeRatio <= 0) continue;
+      final Color base;
+      switch (p.kind) {
+        case 0:
+          base = const Color(0xFFFFB800);
+          break;
+        case 1:
+          base = appTheme.playBg;
+          break;
+        case 2:
+          base = appTheme.songsBg;
+          break;
+        default:
+          base = const Color(0xFFEF4444);
+      }
+      _fillPaint.color = base.withValues(alpha: lifeRatio);
+      canvas.drawCircle(
+        Offset(p.x, p.y),
+        1.5 + 2.5 * lifeRatio,
+        _fillPaint,
+      );
+    }
+    _fillPaint.color = const Color(0xFFFFFFFF);
 
     final now = DateTime.now().millisecondsSinceEpoch;
     for (final fb in feedbacks) {
@@ -1145,4 +1442,17 @@ class _GameTilesPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _GameTilesPainter oldDelegate) => true;
+}
+
+/// A single pooled spark. Instances are created once in State and
+/// reused for every burst; paint() never allocates these.
+class _Particle {
+  double x = 0;
+  double y = 0;
+  double vx = 0;
+  double vy = 0;
+  double life = 0;
+  double maxLife = 1;
+  int kind = 0;
+  bool active = false;
 }

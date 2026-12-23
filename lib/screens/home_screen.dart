@@ -428,7 +428,18 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
       body: _currentIndex == 0
-          ? SafeArea(
+          ? Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    theme.background,
+                    theme.surfaceVariant.withValues(alpha: 0.55),
+                  ],
+                ),
+              ),
+              child: SafeArea(
               child: Column(
                 children: [
                   Padding(
@@ -447,13 +458,6 @@ class _HomeScreenState extends State<HomeScreen> {
                               fontWeight: FontWeight.w900,
                               letterSpacing: 2.5,
                               color: theme.textPrimary,
-                              shadows: const [
-                                Shadow(
-                                  offset: Offset(0, 4),
-                                  blurRadius: 4,
-                                  color: Colors.black12,
-                                ),
-                              ],
                             ),
                           ),
                         ),
@@ -498,10 +502,10 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: Container(
                             padding: const EdgeInsets.all(16),
                             decoration: BoxDecoration(
-                              color: theme.cardBg,
+                              color: theme.cardBg.withValues(alpha: 0.88),
                               borderRadius: BorderRadius.circular(20),
                               border: Border.all(
-                                color: theme.border,
+                                color: theme.border.withValues(alpha: 0.75),
                                 width: 1.5,
                               ),
                             ),
@@ -608,6 +612,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ],
               ),
+            ),
             )
           : SettingsScreen(
               appTheme: widget.appTheme,
